@@ -283,6 +283,18 @@ def test_grouped_sum_selects_backend_for_value_columns(build, implementation):
     pd.testing.assert_frame_equal(result, build(frame))
 
 
+def test_grouped_string_sum_from_parquet(tmp_path):
+    frame = pd.DataFrame({"g": [1, 1], "s": ["x", "y"]})
+    path = tmp_path / "data.parquet"
+    frame.to_parquet(path)
+    dag = st.deferred(pd.read_parquet)(path).groupby("g", as_index=False)["s"].sum()
+    with st.config(implementation_selector="greedy"):
+        ops, split = optimize_plan(dag)
+    assert isinstance(ops[-1], PandasAggregateOp)
+    pd.testing.assert_frame_equal(SequentialScheduler(ops, split).evaluate(),
+                                  frame.groupby("g", as_index=False)["s"].sum())
+
+
 def test_unnamed_computed_frame_output_has_one_logical_name():
     data = {"g": ["a", "a"], "a": [2, 3], "b": [4, 5]}
     def make():

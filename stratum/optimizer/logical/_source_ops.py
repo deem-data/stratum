@@ -19,6 +19,8 @@ import stat
 import numpy as np
 import pandas as pd
 import polars as pl
+import pyarrow.parquet as pq
+from pandas.io._util import arrow_table_to_pandas
 import logging
 
 logger = logging.getLogger(__name__)
@@ -244,6 +246,42 @@ class ReadParquetOp(FileReadOp):
     value)`` tuples, or a list of such lists. ``None`` means not given."""
     OPTIONS = {"columns": None, "filters": None, "storage_options": None}
     fields = ["file_path", *OPTIONS, "pandas_options"]
+
+    def propagate_output_schema(self):
+        """Read the footer of a single local file and apply the reader's projection."""
+        self.output_schema = None
+        path = self.file_path
+        options = self.pandas_options.copy()
+        engine = options.pop("engine", "auto")
+        if (not isinstance(path, (str, PurePath)) or "://" in str(path)
+                or not os.path.isfile(path) or isinstance(self.columns, OperandRef)
+                or engine not in ("auto", "pyarrow") or options.keys() - {"dtype_backend"}):
+            return
+        try:
+            footer = pq.read_metadata(path)
+            # Use the same conversion as pd.read_parquet to restore stored index
+            # fields and pandas dtypes, without reading a row group.
+            parquet_schema = footer.schema
+            frame = arrow_table_to_pandas(parquet_schema.to_arrow_schema().empty_table(), **options)
+            if not all(isinstance(name, str) for name in frame.columns):
+                return
+            schema = _schema.schema_of_frame(frame)
+            if self.columns is not None:
+                schema = _schema.project_columns(schema, self.columns)
+            if schema is None:
+                return
+            # Nulls can widen NumPy integers to float and booleans to object.
+            for i in range(footer.num_columns):
+                name = parquet_schema.column(i).path
+                dtype = frame[name].dtype if name in schema else None
+                if isinstance(dtype, np.dtype) and dtype.kind in "iub":
+                    stats = (footer.row_group(j).column(i).statistics
+                             for j in range(footer.num_row_groups))
+                    if any(chunk is None or chunk.null_count != 0 for chunk in stats):
+                        schema[name] = _schema.UNKNOWN_DTYPE
+            self.output_schema = schema
+        except Exception:
+            logger.debug("Could not derive schema for %s; falling back to unknown.", path)
 
 
 class LoadNumpyOp(SourceOp):

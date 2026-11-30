@@ -6,6 +6,8 @@ from unittest import mock
 
 import pandas as pd
 import polars as pl
+import pyarrow as pa
+import pyarrow.parquet as pq
 
 import stratum as st
 from stratum.optimizer._optimize import OptConfig, logical_optimize
@@ -27,7 +29,7 @@ from stratum.optimizer.logical._column_expr import (
     AggExpr, AllCols, AstypeExpr, BinOpExpr, ClipExpr, Col, DtExpr, FillnaExpr,
     IsinExpr, IsnaExpr, NotnaExpr, OperandLeaf, StrExpr, WhereExpr)
 from stratum.optimizer.logical._scoring import Metric
-from tests._helpers import csv_file
+from tests._helpers import csv_file, parquet_file
 
 
 def _logical_ops(dag):
@@ -143,10 +145,38 @@ class TestSchemaPropagation(unittest.TestCase):
             op.propagate_output_schema()
             self.assertIsNone(op.output_schema)
 
-    def test_non_csv_source_format_is_unknown(self):
+    def test_parquet_source_schema_and_projection(self):
+        frame = pd.DataFrame({"s": ["x", "y"], "v": [1, 2]}, index=pd.Index([3, 7], name="row"))
+        with parquet_file(frame) as path:
+            for columns in (None, ["v", "s"], ["s"], []):
+                with self.subTest(columns=columns):
+                    dag = st.deferred(pd.read_parquet)(path, columns=columns)
+                    op = _schema_op(dag, ReadParquetOp)
+                    expected = {"s": pl.String, "v": pl.Int64}
+                    names = frame.columns if columns is None else columns
+                    self.assertEqual(list(op.output_schema.items()), [(c, expected[c]) for c in names])
+
+    def test_parquet_source_missing_file_is_unknown(self):
         op = ReadParquetOp(file_path="/some/file.parquet")
         op.propagate_output_schema()
         self.assertIsNone(op.output_schema)
+
+    def test_parquet_integer_with_nulls_depends_on_reader_dtype_backend(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "data.parquet")
+            pq.write_table(pa.table({"v": [1, None]}), path)
+            for options, dtype in [({}, pl.Unknown), ({"dtype_backend": "pyarrow"}, pl.Int64)]:
+                with self.subTest(options=options):
+                    dag = st.deferred(pd.read_parquet)(path, **options)
+                    self.assertEqual(_schema_op(dag, ReadParquetOp).output_schema["v"], dtype)
+
+    def test_parquet_source_skips_remote_paths_and_datasets(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch("pyarrow.parquet.read_metadata") as read:
+            for path in (directory, "s3://bucket/data.parquet", OperandRef(0)):
+                op = ReadParquetOp(file_path=path)
+                op.propagate_output_schema()
+                self.assertIsNone(op.output_schema)
+            read.assert_not_called()
 
     def test_csv_source_unreadable_path_falls_back_to_unknown(self):
         op = ReadCSVOp(file_path="/no/such/file.csv")
