@@ -72,16 +72,17 @@ def test_direct_sum_preserves_storage_specific_nan_semantics(values):
         np.testing.assert_equal(result, expected)
 
 
+@pytest.mark.parametrize("func", ["min", "max"])
 @pytest.mark.parametrize("dtype,values", [
     ("int8", [-5, 2]), ("uint32", []), ("Int16", [None, -3]),
     ("Int16", [None]), ("uint64[pyarrow]", [2**63, None]), ("int64[pyarrow]", []),
     ("float64", []), ("float64", [None, None]), ("float64", [3., None]),
     ("double[pyarrow]", [None, None]),
 ])
-def test_min_preserves_scalar_dtype_and_missing_values(dtype, values):
+def test_extrema_preserve_scalar_dtype_and_missing_values(func, dtype, values):
     frame = pd.DataFrame({"v": pd.Series(values, dtype=dtype)})
-    ops, result = execute(lambda df: df["v"].min(), frame=frame)
-    expected = frame["v"].min()
+    ops, result = execute(lambda df: getattr(df["v"], func)(), frame=frame)
+    expected = getattr(frame["v"], func)()
     assert isinstance(ops[-1], PolarsScalarAggregateOp)
     assert type(result) is type(expected)
     if expected is pd.NA:
@@ -90,15 +91,17 @@ def test_min_preserves_scalar_dtype_and_missing_values(dtype, values):
         np.testing.assert_equal(result, expected)
 
 
+@pytest.mark.parametrize("func", ["min", "max"])
 @pytest.mark.parametrize("map_fusion,aggregate_fusion",
                          [(False, False), (True, False), (True, True)])
 @pytest.mark.parametrize("dtype", ["float64", "Float64", "double[pyarrow]"])
-@pytest.mark.parametrize("values", [[3., float("inf"), None], [float("inf"), None], []])
-def test_computed_min_preserves_scalar_and_fusion(map_fusion, aggregate_fusion, dtype, values):
+@pytest.mark.parametrize("values", [[3., -2., float("inf"), None], [float("inf"), None], []])
+def test_computed_extrema_preserve_scalar_and_fusion(
+        func, map_fusion, aggregate_fusion, dtype, values):
     frame = pd.DataFrame({"a": pd.Series(values, dtype=dtype), "b": pd.Series(
         [0. if x == float("inf") else 2. for x in values], dtype=dtype)})
     def build(df):
-        return (df["a"] * df["b"]).min()
+        return getattr(df["a"] * df["b"], func)()
     ops, result = execute(build, frame=frame, fused=map_fusion,
                           map_aggregate_fusion=aggregate_fusion)
     assert isinstance(ops[-1], PolarsScalarAggregateOp)
@@ -112,15 +115,16 @@ def test_computed_min_preserves_scalar_and_fusion(map_fusion, aggregate_fusion, 
         np.testing.assert_equal(result, expected)
 
 
+@pytest.mark.parametrize("func", ["min", "max"])
 @pytest.mark.parametrize("values", [
     pd.arrays.ArrowExtensionArray(pa.array([1., np.nan, None])),
     pd.arrays.ArrowExtensionArray(pa.array([np.nan, None])),
     pd.arrays.FloatingArray(np.array([1., np.nan, 0.]), np.array([False, False, True])),
 ])
-def test_min_over_valid_nan_respects_storage(values):
+def test_extrema_over_valid_nan_respect_storage(func, values):
     frame = pd.DataFrame({"v": values})
-    ops, result = execute(lambda df: df["v"].min(), frame=frame)
-    expected = frame["v"].min()
+    ops, result = execute(lambda df: getattr(df["v"], func)(), frame=frame)
+    expected = getattr(frame["v"], func)()
     assert isinstance(ops[-1], PolarsScalarAggregateOp)
     assert type(result) is type(expected)
     if expected is pd.NA:

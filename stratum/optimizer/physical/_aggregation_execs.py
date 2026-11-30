@@ -158,7 +158,7 @@ class PolarsScalarAggregateOp(AggregateOp, PhysicalOp):
         if name is not None or not isinstance(agg.child, AllCols) or agg.params:
             return False
         source = op.inputs[0]
-        return (agg.func in ("sum", "min") and source.output_type is OutputType.SERIES
+        return (agg.func in ("sum", "min", "max") and source.output_type is OutputType.SERIES
                 and _scalar_input_dtype(source) is not None)
 
     def on_impl_selected(self, ctx):
@@ -170,11 +170,10 @@ class PolarsScalarAggregateOp(AggregateOp, PhysicalOp):
         if self._arithmetic:
             # pandas arithmetic masks NaNs, including on Arrow and nullable floats.
             values = values.fill_nan(None)
-        if self.aggregations[0][1].func == "min":
-            return values.min()
-        if self._dtype.kind in "iu":
+        func = self.aggregations[0][1].func
+        if func == "sum" and self._dtype.kind in "iu":
             values = values.cast(pl.UInt64 if self._dtype.kind == "u" else pl.Int64)
-        return values.sum()
+        return getattr(values, func)()
 
     def _as_scalar(self, value, length):
         if value is None:
@@ -184,7 +183,7 @@ class PolarsScalarAggregateOp(AggregateOp, PhysicalOp):
             return np.float64(np.nan) if length else float("nan")
         if isinstance(self._dtype, pd.ArrowDtype):
             return value
-        if self.aggregations[0][1].func == "min":
+        if self.aggregations[0][1].func in ("min", "max"):
             return self._dtype.type(value)
         if self._dtype.kind == "f":
             if isinstance(self._dtype, pd.Float64Dtype) and np.isnan(value):
@@ -195,8 +194,8 @@ class PolarsScalarAggregateOp(AggregateOp, PhysicalOp):
     def process(self, inputs: list):
         series = inputs[0]
         # A valid NaN in a projected nullable float column propagates to pd.NA.
-        if (self.aggregations[0][1].func == "min" and isinstance(self._dtype, pd.Float64Dtype)
-                and not self._arithmetic and series.is_nan().any()):
+        if (self.aggregations[0][1].func in ("min", "max") and not self._arithmetic
+                and isinstance(self._dtype, pd.Float64Dtype) and series.is_nan().any()):
             return pd.NA
         return self._as_scalar(self._reduce(series), len(series))
 
