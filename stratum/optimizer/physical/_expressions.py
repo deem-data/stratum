@@ -327,6 +327,11 @@ def _(expr: AggExpr, ctx):
     # and a whole-frame one (inside select()). Reductions and parameters polars
     # cannot express were refused at plan time (see _agg_supports_polars).
     obj = to_polars(expr.child, ctx)
+    # Input columns already have nulls for missing values. Arithmetic such as
+    # 0 / 0 can introduce a new NaN before the reduction.
+    if (expr.func != "size" and not isinstance(expr.child, (Col, AllCols))
+            and _polars_expr_dtype(expr.child, obj, ctx) in (pl.Float32, pl.Float64)):
+        obj = obj.fill_nan(None)
     if expr.func in {"first", "last"} and expr.params.get("skipna", True):
         obj = obj.drop_nulls()
     params = _agg_polars_params(expr)

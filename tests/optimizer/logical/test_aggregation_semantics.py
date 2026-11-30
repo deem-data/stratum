@@ -12,7 +12,7 @@ from stratum.optimizer.logical._column_expr import AggExpr, AllCols, BinOpExpr, 
 from stratum.optimizer.logical._map_ops import ExpressionMapOp
 from stratum.optimizer.logical._numeric_ops import NumericOp
 from stratum.optimizer.logical._ops import OutputType
-from stratum.optimizer.physical._aggregation_execs import PolarsAggregateOp
+from stratum.optimizer.physical._aggregation_execs import PandasAggregateOp, PolarsAggregateOp
 from stratum.optimizer.physical._join_execs import (
     PandasIsInSemiJoinOp, PandasMergeSemiJoinOp, PolarsFilteringJoinOp)
 from stratum.runtime._scheduler import SequentialScheduler
@@ -257,6 +257,30 @@ def test_real_computed_reduction_folds_and_preserves_series_name():
     assert not any(isinstance(op, NumericOp) for op in ops)
     agg = next(op for op in ops if isinstance(op, AggregateOp))
     assert isinstance(agg.aggregations[0][1].child, BinOpExpr)
+
+
+def test_grouped_sum_skips_nan_produced_by_division():
+    frame = pd.DataFrame({"g": ["a", "a", "b"], "x": [0., 4., 0.], "y": [0., 2., 0.]})
+
+    def build(d):
+        return (d["x"] / d["y"]).groupby(d["g"]).agg(total="sum")
+
+    result, ops = plan_and_evaluate(build, frame, "greedy")
+    assert isinstance(ops[-1], PolarsAggregateOp)
+    pd.testing.assert_frame_equal(result, build(frame).reset_index())
+
+
+@pytest.mark.parametrize("build,implementation", [
+    (lambda d: d.groupby("g", as_index=False)["s"].sum(), PandasAggregateOp),
+    (lambda d: d.groupby("g", as_index=False).sum(), PandasAggregateOp),
+    (lambda d: d.groupby("g", as_index=False)["v"].sum(), PolarsAggregateOp),
+    (lambda d: d[["g", "v"]].groupby("g", as_index=False).sum(), PolarsAggregateOp),
+], ids=["string-column", "mixed-frame", "numeric-column", "string-key-only"])
+def test_grouped_sum_selects_backend_for_value_columns(build, implementation):
+    frame = pd.DataFrame({"g": ["a", "a", "b"], "s": ["x", "y", "z"], "v": [1, 2, 3]})
+    result, ops = plan_and_evaluate(build, frame, "greedy")
+    assert isinstance(ops[-1], implementation)
+    pd.testing.assert_frame_equal(result, build(frame))
 
 
 def test_unnamed_computed_frame_output_has_one_logical_name():

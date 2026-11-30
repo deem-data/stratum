@@ -211,6 +211,18 @@ class PolarsFusedScalarAggregateOp(PolarsScalarAggregateOp):
         return self._as_scalar(frame.select(self._reduce(values)).item(), frame.height)
 
 
+def _sums_string_column(agg, schema: pl.Schema, grouping: tuple) -> bool:
+    """A grouped pandas sum concatenates strings in the reduced columns."""
+    if agg.func != "sum":
+        return False
+    if isinstance(agg.child, Col):
+        return schema.get(agg.child.name) == pl.String
+    if isinstance(agg.child, AllCols):
+        keys = {key.name for key in grouping if isinstance(key, Col)}
+        return any(dtype == pl.String and name not in keys for name, dtype in schema.items())
+    return False
+
+
 @physical_impl(of=AggregateOp, backend="polars")
 class PolarsAggregateOp(AggregateOp, PhysicalOp):
 
@@ -229,6 +241,12 @@ class PolarsAggregateOp(AggregateOp, PhysicalOp):
         # Polars has no pandas index labels or unobserved categorical groups.
         if op.observed is False or op.level is not None:
             return False
+        if op.grouped and op.inputs:
+            schema = op.inputs[0].output_schema
+            if isinstance(schema, pl.Schema) and any(
+                    _sums_string_column(agg, schema, op.grouping) for _, agg in op.aggregations):
+                op._unsupported_reason = "grouped string sum requires pandas concatenation"
+                return False
         return refuse_unsupported_exprs(
             op, [*(agg for _, agg in op.aggregations), *op.grouping])
 
