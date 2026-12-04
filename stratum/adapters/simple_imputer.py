@@ -12,9 +12,10 @@ import os
 import warnings
 
 import numpy as np
+import polars as pl
 from sklearn.impute import MissingIndicator, SimpleImputer
 from sklearn.utils._missing import is_scalar_nan
-from sklearn.utils.validation import check_is_fitted, validate_data
+from sklearn.utils.validation import check_array, check_is_fitted, _check_n_features, validate_data
 
 from .. import _rust_backend as rb
 from .._config import get_config
@@ -73,6 +74,15 @@ class RustySimpleImputer(SimpleImputer):
         return array.ndim == 2 and array.dtype in (np.dtype("float32"), np.dtype("float64"))
 
     def fit(self, X, y=None):
+        # sklearn 1.8 does not discover Polars 2 names. Keep the metadata
+        # separate from the dense values, including on reference fit paths.
+        names = np.asarray(X.columns, dtype=object) if isinstance(X, pl.DataFrame) else None
+        self._fit(X.to_numpy() if names is not None else X, y)
+        if names is not None:
+            self.feature_names_in_ = names
+        return self
+
+    def _fit(self, X, y=None):
         self._stratum_native_fit = False
         if not self._native_input(X):
             return super().fit(X, y)
@@ -109,9 +119,22 @@ class RustySimpleImputer(SimpleImputer):
 
     def transform(self, X):
         check_is_fitted(self, "statistics_")
+        is_polars = isinstance(X, pl.DataFrame)
+        if is_polars:
+            names = getattr(self, "feature_names_in_", None)
+            if names is not None and not np.array_equal(names, X.columns):
+                raise ValueError("The feature names should match those that were passed during fit, "
+                                 "in the same order.")
+            X = X.to_numpy()
         if not (getattr(self, "_stratum_native_fit", False) and self._native_input(X)):
             return super().transform(X)
-        X = validate_data(self, X, reset=False, dtype=None, ensure_all_finite="allow-nan")
+        if is_polars:
+            # Names were checked above; validate the array without treating it
+            # as an unnamed user input or changing the fitted metadata.
+            X = check_array(X, dtype=None, ensure_all_finite="allow-nan", estimator=self)
+            _check_n_features(self, X, reset=False)
+        else:
+            X = validate_data(self, X, reset=False, dtype=None, ensure_all_finite="allow-nan")
         stats = np.asarray(self.statistics_, dtype=self._fill_dtype).astype(np.float64, copy=False)
         valid = np.ones(len(stats), dtype=bool) if self.keep_empty_features else ~np.isnan(stats)
         if not valid.all():

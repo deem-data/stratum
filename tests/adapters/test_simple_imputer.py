@@ -1,6 +1,7 @@
 """SimpleImputer parity, native dispatch, and reference fallbacks."""
 import numpy as np
 import pandas as pd
+import polars as pl
 import pytest
 from scipy import sparse
 from sklearn.base import clone
@@ -77,6 +78,31 @@ def test_layouts_and_names(layout, strategy):
             actual.transform(X[list("bacdef")])
     else:
         np.testing.assert_allclose(actual.fit_transform(X), reference.fit_transform(X), atol=1e-12)
+
+
+@pytest.mark.parametrize("strategy", ["mean", "median"])
+def test_polars_feature_names_and_validation(strategy):
+    frame = pd.DataFrame({"pickup_latitude": [40.7, np.nan, 40.9],
+                          "dropoff_latitude": [np.nan, 40.8, 41.]})
+    source = pl.from_pandas(frame)
+    before = source.clone()
+    actual = _native(strategy=strategy, add_indicator=True).set_output(transform="polars")
+    reference = SimpleImputer(strategy=strategy, add_indicator=True).fit(frame)
+    result = actual.fit_transform(source)
+    assert actual._stratum_native_fit
+    assert isinstance(result, pl.DataFrame)
+    assert result.columns == list(reference.get_feature_names_out())
+    np.testing.assert_array_equal(actual.feature_names_in_, reference.feature_names_in_)
+    np.testing.assert_allclose(result.to_numpy(), reference.transform(frame))
+    np.testing.assert_allclose(actual.transform(source).to_numpy(), reference.transform(frame))
+    with pytest.raises(ValueError, match="feature names"):
+        actual.transform(source.select(list(reversed(source.columns))))
+    assert source.equals(before)
+    renamed = source.rename({"pickup_latitude": "latitude"})
+    actual.fit(renamed)
+    np.testing.assert_array_equal(actual.feature_names_in_, renamed.columns)
+    actual.fit(source.to_numpy())
+    assert not hasattr(actual, "feature_names_in_")
 
 
 @pytest.mark.parametrize("strategy", ["mean", "median", "most_frequent", "constant"])
