@@ -3,7 +3,8 @@
 Index checks allow pandas -> Polars conversions, which discard pandas labels.
 Polars -> pandas yields a RangeIndex, so it is allowed only where the pandas
 plan also has a default index (:func:`has_default_index`); otherwise the
-producer must run on pandas. Strings convert to pandas' ``str`` dtype.
+producer must run on pandas. Dates retain Arrow date dtypes, and strings
+convert to pandas' ``str`` dtype.
 """
 from __future__ import annotations
 
@@ -11,6 +12,7 @@ from typing import NamedTuple
 
 import pandas as pd
 import polars as pl
+import pyarrow as pa
 
 from stratum.optimizer.logical._base import FRAME_TYPES, IRNode, IndexEffect
 from stratum.optimizer.physical._physical_ops import PhysicalOp
@@ -51,11 +53,19 @@ def to_polars(value):
 
 
 def to_pandas(value):
-    """polars -> pandas via Arrow defaults: dates as ``datetime.date``, strings as ``str``."""
+    """Polars -> pandas with Arrow date dtypes and pandas' ``str`` dtype.
+
+    Arrow-backed dates support both ``.dt`` accessors and ``datetime.date``
+    comparisons, including when a downstream pandas call requires a conversion.
+    """
     if isinstance(value, pl.Series):
         return to_pandas(value.to_frame()).iloc[:, 0]
     if isinstance(value, pl.DataFrame):
-        frame = value.to_arrow().to_pandas()
+        frame = value.to_arrow().to_pandas(
+            types_mapper=lambda dtype: (
+                pd.ArrowDtype(dtype) if pa.types.is_date(dtype) else None
+            )
+        )
         strings = [name for name, dtype in value.schema.items() if dtype == pl.String]
         return frame.astype({name: "str" for name in strings}) if strings else frame
     return value
