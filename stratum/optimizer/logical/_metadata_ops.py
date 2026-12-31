@@ -38,32 +38,43 @@ class RenameOp(MetadataOp):
 
     - ``columns`` / ``index``: a label mapping or function; ``None`` preserves
       that axis.
+    - ``positional``: ``True`` replaces all columns in order using the tuple
+      of labels in ``columns``. ``False`` indicates a mapping of old_name: new_name.
     - ``errors``: ``"raise"`` for absent mapped labels, ``"ignore"`` to skip them.
     - ``label``: ``(name,)`` sets the Series name, including ``(None,)`` to clear
       it; ``None`` preserves the name.
     - ``as_frame``: return a DataFrame. Without an explicit label, use the
       Series name, or ``0`` if the Series is unnamed.
     """
-    fields = ["columns", "index", "errors", "label", "as_frame"]
+    fields = ["columns", "index", "errors", "label", "as_frame", "positional"]
 
     @property
     def index_effect(self):
         return IndexEffect.KEEP if self.index is None else IndexEffect.NEW
 
     def __init__(self, columns=None, index=None, errors="ignore", label: tuple | None = None,
-                 as_frame: bool = False, inputs: list[Op] = None, outputs: list[Op] = None):
-        super().__init__(name="to_frame" if as_frame else "rename", inputs=inputs,
-                         outputs=outputs)
+                 as_frame: bool = False, inputs: list[Op] = None, outputs: list[Op] = None,
+                 positional: bool = False):
+        name = "to_frame" if as_frame else "set_axis" if positional else "rename"
+        super().__init__(name=name, inputs=inputs, outputs=outputs)
         self.output_type = OutputType.FRAME
         self.columns = columns
         self.index = index
         self.errors = errors
         self.label = label
         self.as_frame = as_frame
+        self.positional = positional
 
     def propagate_output_schema(self):
         """Propagate column labels; non-string Series labels yield unknown schema."""
-        source = self.inputs[0].output_schema
+        source = self.inputs[0].output_schema if self.inputs else None
+        if self.positional:
+            names = _schema.as_column_list(self.columns)
+            self.output_schema = (
+                _schema.rename_columns(source, dict(zip(source, names, strict=True)))
+                if _schema.is_known(source) and names is not None and len(source) == len(names)
+                else None)
+            return
         if self.label is not None:
             label = self.label[0]
             self.output_schema = (
@@ -267,15 +278,26 @@ def make_set_index_op(op: MethodCallOp) -> RowLabelsOp | None:
     return substitute_op(op, RowLabelsOp(keys=tuple(keys)))
 
 
-def make_set_axis_op(op: MethodCallOp) -> RowLabelsOp | None:
-    """Parse ``set_axis(labels)`` along the rows into a :class:`RowLabelsOp`.
+def make_set_axis_op(op: MethodCallOp) -> RowLabelsOp | RenameOp | None:
+    """Parse ``set_axis(labels)`` into a :class:`RowLabelsOp` or :class:`RenameOp`.
 
-    Labels must come from another input, such as ``other.index`` or a column.
-    Literal labels, column-axis changes, and ``copy`` remain opaque.
+    Row-axis labels must come from another input, such as ``other.index`` or
+    a column. A DataFrame column-axis call with static unique string labels in
+    a list or tuple becomes a positional :class:`RenameOp`. Literal row labels
+    and ``copy`` remain opaque.
     """
     call = op.bind_pandas()
     if call is None or set(call) - {"labels", "axis"}:
         return None
+    if call.get("axis", 0) in (1, "columns"):
+        if op.inputs[0].output_type is not OutputType.FRAME:
+            return None
+        labels = call["labels"]
+        if (type(labels) not in (list, tuple)
+                or not all(isinstance(label, str) for label in labels)
+                or len(set(labels)) != len(labels)):
+            return None
+        return substitute_op(op, RenameOp(columns=tuple(labels), positional=True))
     if call.get("axis", 0) not in (0, "index", "rows") or not isinstance(
             call["labels"], OperandRef) or call["labels"].k == 0:
         return None

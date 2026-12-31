@@ -22,6 +22,8 @@ from stratum.optimizer.physical._registry import physical_impl
 @physical_impl(of=RenameOp, backend="pandas")
 class PandasRenameOp(RenameOp, PhysicalOp):
     def process(self, inputs: list):
+        if self.positional:
+            return inputs[0].set_axis(list(self.columns), axis=1)
         if self.as_frame:
             # to_frame(None) names the column None; omission preserves the Series
             # name, or uses 0 for an unnamed Series.
@@ -52,6 +54,9 @@ class PolarsRenameOp(RenameOp, PhysicalOp):
         return True
 
     def process(self, inputs: list):
+        if self.positional:
+            return inputs[0].rename(
+                dict(zip(inputs[0].columns, self.columns, strict=True)))
         if self.as_frame:
             return inputs[0].to_frame(self.label[0])
         if self.label is not None:

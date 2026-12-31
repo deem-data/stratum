@@ -264,6 +264,23 @@ class TestSchemaPropagation(unittest.TestCase):
         self.assertEqual({"x": "a"}, op.columns)
         self.assertEqual(["a", "y", "z"], list(op.output_schema.keys()))
 
+    def test_positional_rename_replaces_columns_preserving_dtypes(self):
+        frame = pd.DataFrame({"x": [1, 2], "y": [1.5, 2.5], "z": ["a", "b"]})
+        op = _schema_op(st.as_data_op(frame).set_axis(["z", "x", "w"], axis=1), RenameOp)
+        self.assertEqual(["z", "x", "w"], list(op.output_schema.keys()))
+        self.assertEqual(pl.Int64, op.output_schema["z"])
+        self.assertEqual(pl.Float64, op.output_schema["x"])
+        self.assertEqual(pl.String, op.output_schema["w"])
+
+    def test_positional_rename_mismatching_length_and_duplicates_are_unknown(self):
+        source = _stub(pl.Schema({"a": pl.Int64, "b": pl.Float64}))
+        for columns in (("x",), ("x", "y", "z"), ("x", "x")):
+            with self.subTest(columns=columns):
+                op = RenameOp(columns=columns, positional=True)
+                op.inputs = [source]
+                op.propagate_output_schema()
+                self.assertIsNone(op.output_schema)
+
     def test_reset_index_keeps_the_columns(self):
         # only the dropping form is extracted: the old labels do not become a column.
         op = _schema_op(st.as_data_op(self.df).reset_index(drop=True), RowLabelsOp)
@@ -549,6 +566,14 @@ class TestSchemaPropagation(unittest.TestCase):
         op.inputs = [_stub(None)]
         op.propagate_output_schema()
         self.assertIsNone(op.output_schema)
+
+    def test_positional_rename_unknown_input_propagates(self):
+        for inputs in ([_stub(None)], []):
+            with self.subTest(inputs=len(inputs)):
+                op = RenameOp(columns=("x", "y"), positional=True)
+                op.inputs = inputs
+                op.propagate_output_schema()
+                self.assertIsNone(op.output_schema)
 
     def test_join_how_widens_the_nullable_sides_dtypes(self):
         # An unmatched row is null-filled, which widens int64 -> float64. Ground

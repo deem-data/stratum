@@ -36,6 +36,7 @@ class TestRenameExtraction(unittest.TestCase):
     def test_columns_and_index_keywords(self):
         op = make_rename_op(_call("rename", columns={"a": "x"}, index={0: 9}))
         self.assertEqual(({"a": "x"}, {0: 9}, "ignore"), (op.columns, op.index, op.errors))
+        self.assertIs(op.positional, False)
 
     def test_a_positional_mapper_renames_the_index_by_default(self):
         # pandas' default axis is the index, not the columns.
@@ -115,6 +116,45 @@ class TestRenameExecution(unittest.TestCase):
         from stratum.optimizer.physical._metadata_execs import PolarsRenameOp
         self.assertFalse(PolarsRenameOp.supports(RenameOp(index={0: 9}), None))
         self.assertTrue(PolarsRenameOp.supports(RenameOp(columns={"a": "x"}), None))
+
+    def test_pandas_set_axis_relabels_columns_by_position(self):
+        df = pd.DataFrame({"a": [1, 2], "b": [3, 4]})
+        op = RenameOp(columns=("x", "y"), positional=True)
+        pd.testing.assert_frame_equal(df.set_axis(["x", "y"], axis=1), run_op(op, df))
+
+    def test_polars_set_axis_relabels_columns_by_position(self):
+        with force_polars():
+            frame = pl.DataFrame({"a": [1, 2], "b": [3, 4]})
+            op = RenameOp(columns=("x", "y"), positional=True)
+            result = run_op(op, frame)
+        self.assertEqual(["x", "y"], result.columns)
+        self.assertTrue(result.equals(frame.rename({"a": "x", "b": "y"})))
+
+    def test_polars_set_axis_handles_swapped_and_overlapping_names(self):
+        frame = pl.DataFrame({"a": [1, 2], "b": [3, 4]})
+        for columns in (("b", "a"), ("b", "c")):
+            with self.subTest(columns=columns), force_polars():
+                result = run_op(RenameOp(columns=columns, positional=True), frame)
+                self.assertEqual(list(columns), result.columns)
+                self.assertEqual([1, 2], result[columns[0]].to_list())
+                self.assertEqual([3, 4], result[columns[1]].to_list())
+
+    def test_set_axis_zero_row_frame_on_both_backends(self):
+        df = pd.DataFrame({"a": pd.Series(dtype="int64"), "b": pd.Series(dtype="str")})
+        pd_result = run_op(RenameOp(columns=("x", "y"), positional=True), df)
+        pd.testing.assert_frame_equal(df.set_axis(["x", "y"], axis=1), pd_result)
+        with force_polars():
+            pl_result = run_op(RenameOp(columns=("x", "y"), positional=True), pl.from_pandas(df))
+        self.assertEqual(["x", "y"], pl_result.columns)
+        self.assertEqual((0, 2), pl_result.shape)
+
+    def test_set_axis_length_mismatch_raises_on_both_backends(self):
+        op = RenameOp(columns=("x",), positional=True)
+        with self.assertRaisesRegex(ValueError, "Length mismatch"):
+            run_op(op, pd.DataFrame({"a": [1], "b": [2]}))
+        with force_polars(), self.assertRaises(ValueError):
+            run_op(RenameOp(columns=("x",), positional=True),
+                   pl.DataFrame({"a": [1], "b": [2]}))
 
 
 class TestToFrame(unittest.TestCase):
@@ -286,6 +326,38 @@ class TestSetAxis(unittest.TestCase):
         self.assertNotEqual(index_origin(x), index_origin(column))
 
 
+class TestSetAxisColumns(unittest.TestCase):
+    """`set_axis` along the columns with static labels is a positional rename."""
+
+    def test_static_labels_become_a_positional_rename(self):
+        for axis in (1, "columns"):
+            for labels in (["x", "y"], ("x", "y")):
+                with self.subTest(axis=axis, labels=type(labels).__name__):
+                    op = make_set_axis_op(_call("set_axis", labels, axis=axis))
+                    self.assertIsInstance(op, RenameOp)
+                    self.assertEqual(("x", "y"), op.columns)
+                    self.assertIs(op.positional, True)
+
+    def test_labels_it_cannot_model_stay_opaque(self):
+        # Duplicated or non-string labels, graph-fed labels, copy=, a Series
+        # receiver, and a row-axis call with literal labels.
+        for call in (_call("set_axis", ["x", "x"], axis=1),
+                     _call("set_axis", [1, 2], axis=1),
+                     _call("set_axis", OperandRef(1), operands=1, axis=1),
+                     _call("set_axis", ["x", "y"], axis=1, copy=False),
+                     _call("set_axis", ["x"], axis=1, output_type=OutputType.SERIES),
+                     _call("set_axis", ["x", "y"])):
+            with self.subTest(call=repr((call.args, call.kwargs))):
+                self.assertIsNone(make_set_axis_op(call))
+
+    def test_positional_rename_differs_from_mapped_rename_in_lineage(self):
+        from stratum.optimizer._lineage import lineage_key
+        positional = RenameOp(columns=("x", "y"), positional=True)
+        mapped = RenameOp(columns=("x", "y"), positional=False)
+        self.assertNotEqual(lineage_key(positional, ["in"]), lineage_key(mapped, ["in"]))
+        self.assertNotEqual(positional.structure_key(), mapped.structure_key())
+
+
 class TestStructureReadExtraction(unittest.TestCase):
     """`.shape` and `.columns` read a frame's structure into a metadata op."""
 
@@ -373,6 +445,7 @@ _RELABELLINGS = {
     "set_axis(other.index)": lambda x: x.assign(m=x["n"].sort_values(ascending=False)
                                                 .set_axis(x.index)),
     "reset_index": lambda x: x[x["n"] > 1].reset_index(drop=True),
+    "column set_axis": lambda x: x.set_axis(["k", "t", "m"], axis=1),
     "to_frame(name)": lambda x: x["c"].to_frame("k").assign(m=x["n"]),
     "to_frame()": lambda x: x["c"].to_frame(),
     "to_frame(None)": lambda x: x["c"].to_frame(None),
