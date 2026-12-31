@@ -152,6 +152,93 @@ def test_wo_key_join(polars):
     assert [200, 300] == to_list(result["b"])
 
 
+def _sorted(frame):
+    """Row order after a join is not significant. Sort every column as text."""
+    frame = frame.reset_index(drop=True)
+    return frame.sort_values(by=list(frame.columns), key=lambda s: s.astype(str),
+                             kind="mergesort").reset_index(drop=True)
+
+
+def assert_polars_merge_matches(left, right, **merge_kwargs):
+    """A Polars join produces the columns and rows pandas' merge produces."""
+    expected = left.merge(right, **merge_kwargs)
+    op_kwargs = {name: merge_kwargs[name]
+                 for name in ("how", "left_on", "right_on", "suffixes")
+                 if name in merge_kwargs}
+    with force_polars():
+        result = run_op(JoinOp(**op_kwargs),
+                        pl.from_pandas(left), pl.from_pandas(right))
+    assert list(expected.columns) == list(result.columns)
+    pd.testing.assert_frame_equal(_sorted(expected),
+                                  _sorted(result.to_pandas()), check_dtype=False)
+
+
+def test_polars_merge_key_name_as_payload_matches_pandas():
+    # When a column is a join key on one side and a payload column on the other,
+    # it does not collapse, both sides get suffixed (`n_key_x`, `n_key_y`).
+    left = pd.DataFrame({"s_key": [1, 2], "n_key": [7, 8], "v": [10, 20]})
+    right = pd.DataFrame({"n_key": [1, 2], "w": [100, 200]})
+    assert_polars_merge_matches(left, right, left_on="s_key", right_on="n_key")
+    assert_polars_merge_matches(right, left, left_on="n_key", right_on="s_key")
+
+
+def test_polars_merge_swapped_keys_match_pandas():
+    # Swapped key pairs (`a`/`b` vs `b`/`a`) do not collapse, so both sides
+    # keep suffixed key columns (`a_x`, `b_x`, `a_y`, `b_y`).
+    left = pd.DataFrame({"a": [1, 2], "b": [10, 20], "v": [1, 2]})
+    right = pd.DataFrame({"a": [20, 30], "b": [2, 3], "w": [3, 4]})
+    assert_polars_merge_matches(left, right, left_on=["a", "b"], right_on=["b", "a"])
+
+
+@pytest.mark.parametrize("how", ["inner", "left", "outer"])
+def test_polars_merge_mixed_keys_match_pandas(how):
+    # When joining on both same-named (`id`) and differently named (`a_key`/`b_key`)
+    # keys, `id` collapses to one column while `a_key` and `b_key` stay separate.
+    left = pd.DataFrame({"id": [1, 1, 2, 3], "a_key": ["x", "y", "x", "x"],
+                         "v": [10, 20, 30, 40]})
+    right = pd.DataFrame({"id": [1, 2, 2, 4], "b_key": ["x", "x", "y", "x"],
+                          "w": [100, 200, 300, 400]})
+    assert_polars_merge_matches(left, right, how=how,
+                                left_on=["id", "a_key"], right_on=["id", "b_key"])
+
+
+def test_polars_outer_merge_fully_matched_shared_keys():
+    # Outer mixed-key join where all shared keys match on both sides (no
+    # right-only rows to backfill).
+    left = pd.DataFrame({"id": [1, 2], "a_key": ["x", "x"], "v": [10, 20]})
+    right = pd.DataFrame({"id": [1, 2], "b_key": ["x", "x"], "w": [1, 2]})
+    assert_polars_merge_matches(left, right, how="outer",
+                                left_on=["id", "a_key"], right_on=["id", "b_key"])
+
+
+def test_polars_outer_merge_multiple_shared_keys_matches_pandas():
+    # Outer join on multiple same-named keys collapses all keys and fills
+    # unmatched left and right rows.
+    left = pd.DataFrame({"k1": [1, 2], "k2": ["a", "b"], "v": [10, 20]})
+    right = pd.DataFrame({"k1": [2, 3], "k2": ["b", "c"], "w": [200, 300]})
+    assert_polars_merge_matches(left, right, how="outer",
+                                left_on=["k1", "k2"], right_on=["k1", "k2"])
+
+
+def test_polars_outer_merge_fills_multiple_shared_keys():
+    # Outer mixed-key join fills every shared key (`k1`, `k2`) from the right on
+    # right-only rows while preserving genuine nulls on left-only rows.
+    left = pd.DataFrame({"k1": [None, "a", "b"], "k2": ["x", "x", "y"],
+                         "a": [1, 1, 2], "v": [10, 20, 30]})
+    right = pd.DataFrame({"k1": ["a", "b", "c"], "k2": ["x", "y", "z"],
+                          "b": [1, 2, 3], "w": [100, 200, 300]})
+    assert_polars_merge_matches(left, right, how="outer",
+                                left_on=["k1", "k2", "a"], right_on=["k1", "k2", "b"])
+
+
+@pytest.mark.parametrize("how", ["inner", "outer"])
+def test_polars_merge_null_keys_match_pandas(how):
+    # Null join keys match each other like pandas `merge()`.
+    left = pd.DataFrame({"id": [1.0, None], "v": ["a", "b"]})
+    right = pd.DataFrame({"id": [None, 2.0], "w": ["x", "y"]})
+    assert_polars_merge_matches(left, right, how=how, left_on="id", right_on="id")
+
+
 @pytest.mark.parametrize("polars", [False, True])
 def test_join_op_wrong_input_count_raises(polars):
     op = JoinOp(how="inner", left_on="k", right_on="k")

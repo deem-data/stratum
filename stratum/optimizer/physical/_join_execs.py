@@ -10,6 +10,7 @@ import pandas as pd
 import polars as pl
 
 from stratum.optimizer.logical._join_ops import FilteringJoinOp, JoinOp
+from stratum.optimizer.logical._schema import as_column_list
 from stratum.optimizer.physical._physical_ops import PhysicalOp
 from stratum.optimizer.physical._registry import physical_impl
 
@@ -52,34 +53,68 @@ class PolarsJoinOp(JoinOp, PhysicalOp):
         if len(inputs) != 2:
             raise ValueError(f"JoinOp expects exactly 2 inputs (left and right dataframes), got {len(inputs)}.")
         left_df, right_df = inputs
-        no_defined_join_columns = self.left_on is None and self.right_on is None
+        left_columns = set(left_df.columns)
+        right_columns = set(right_df.columns)
+        left_keys, right_keys = self._join_keys(left_columns, right_columns)
+        key_pairs = list(zip(left_keys, right_keys, strict=True))
+        # Only same-named keys paired at the same position collapse in pandas.
+        shared_keys = {left for left, right in key_pairs if left == right}
+        # Every overlapping column outside shared_keys gets suffixed.
+        mixed_column_names = (left_columns & right_columns) - shared_keys
+        if mixed_column_names:
+            left_names, right_names = self._correct_schema(mixed_column_names)
+            left_df = left_df.rename(left_names)
+            right_df = right_df.rename(right_names)
+            key_pairs = [(left_names.get(left, left), right_names.get(right, right))
+                         for left, right in key_pairs]
 
-        left_columns_list = list(left_df.columns)
-        common_columns = [col for col in right_df.columns if col in left_columns_list]
-        how = "full" if self.how == "outer" else self.how
-        left_on = common_columns if no_defined_join_columns else self.left_on
-        right_on = common_columns if no_defined_join_columns else self.right_on
+        # Polars only coalesces all key pairs or none. When any pair differs in
+        # name, disable native coalescing so differently named
+        # keys stay separate, and repair shared_keys in _coalesce_like_pandas.
+        coalesce = len(shared_keys) == len(key_pairs)
+        # Polars needs a temporary suffix for right-side shared keys when native
+        # coalesce is off or on multi-key full joins, use "" otherwise so any
+        # unexpected clash fails with DuplicateError instead of silent suffixing.
+        needs_suffix = bool(shared_keys) and (not coalesce or self.how == "outer")
+        suffix = "intermediate_right_suffix" if needs_suffix else ""
 
         result = left_df.join(
             right_df,
-            how=how,
-            left_on=left_on,
-            right_on=right_on,
-            suffix=self.suffixes[1],
-            coalesce=self.left_on == self.right_on,  # coalesce columns with matching join-key names
+            how="full" if self.how == "outer" else self.how,
+            left_on=[left for left, _ in key_pairs],
+            right_on=[right for _, right in key_pairs],
+            suffix=suffix,
+            coalesce=coalesce,
+            nulls_equal=True,
         )
-        if no_defined_join_columns:
-            return result
-        if isinstance(self.left_on, str):
-            key_cols = {self.left_on, self.right_on}
-        else:  # a list or tuple, as supports() admits
-            key_cols = set(self.left_on) | set(self.right_on)
-        mapping = {
-            col: col + self.suffixes[0]
-            for col in common_columns
-            if col not in key_cols
-        }
-        return result.rename(mapping=mapping)
+        if not coalesce and shared_keys:
+            result = self._coalesce_like_pandas(result, shared_keys, suffix)
+        return result
+
+    def _join_keys(self, left_columns, right_columns):
+        if self.left_on is None and self.right_on is None:
+            keys = left_columns & right_columns
+            return keys, keys
+        return as_column_list(self.left_on), as_column_list(self.right_on)
+
+    def _correct_schema(self, mixed_column_names):
+        """Suffix mixed names, including a key name used as payload on the other side."""
+        left_suffix, right_suffix = self.suffixes
+        return ({name: name + left_suffix for name in mixed_column_names},
+                {name: name + right_suffix for name in mixed_column_names})
+
+    def _coalesce_like_pandas(self, result, shared_keys, suffix):
+        # In an outer join, shared keys also need their values on right-only
+        # rows, which are exactly the rows whose left key is null. Checking
+        # each key's null count is a cheap bitmap count, so only coalesce
+        # the keys that actually have missing values. A key with none is
+        # already correct and its suffixed copy is simply dropped.
+        if self.how == "outer":
+            fill_keys = [key for key in shared_keys if result[key].null_count()]
+            if fill_keys:
+                result = result.with_columns(
+                    pl.coalesce(key, key + suffix).alias(key) for key in fill_keys)
+        return result.drop(key + suffix for key in shared_keys)
 
 
 # --- FilteringJoinOp (semi / anti) --------------------------------------------

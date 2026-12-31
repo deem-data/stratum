@@ -6,6 +6,7 @@ import inspect
 import numpy as np
 import pandas as pd
 import polars as pl
+import pyarrow as pa
 import pytest
 import skrub
 
@@ -57,6 +58,7 @@ def test_round_trip_keeps_pandas_reader_dtypes():
     expected = pd.read_parquet(_parquet(FRAME))
     pd.testing.assert_frame_equal(back, expected, check_dtype=False)
     assert back["s"].dtype == expected["s"].dtype           # pandas' str, not object
+    assert back["d"].dtype == pd.ArrowDtype(pa.date32())
     assert isinstance(back["d"].iloc[0], datetime.date)     # not datetime64
     assert back["x"].isna().tolist() == [False, True, False, False]
 
@@ -72,6 +74,29 @@ def _parquet(frame):
 def test_a_series_converts_with_its_name():
     series = to_pandas(pl.Series("s", ["a", None]))
     assert series.name == "s" and series.tolist()[0] == "a" and series.isna().tolist()[1]
+
+
+@pytest.mark.parametrize("as_series", [False, True], ids=["frame", "series"])
+@pytest.mark.parametrize("dates,years", [
+    ([datetime.date(1995, 1, 1), datetime.date(1996, 12, 31), None], [1995, 1996, None]),
+    ([], []),
+], ids=["dates_with_null", "empty"])
+def test_date_conversion_preserves_date_operations(as_series, dates, years):
+    source = pl.Series("date", dates, dtype=pl.Date)
+    converted = to_pandas(source if as_series else source.to_frame())
+    series = converted if as_series else converted["date"]
+
+    assert series.dtype == pd.ArrowDtype(pa.date32())
+    pd.testing.assert_series_equal(
+        series.dt.year, pd.Series(years, name="date", dtype="Int64"), check_dtype=False)
+    assert series.isna().tolist() == [value is None for value in dates]
+    assert (series >= datetime.date(1996, 1, 1)).fillna(False).tolist() == [
+        value is not None and value >= datetime.date(1996, 1, 1) for value in dates]
+
+    restored = to_polars(converted)
+    if not as_series:
+        restored = restored["date"]
+    assert restored.equals(source)
 
 
 # --- conversions in plans -------------------------------------------------------
